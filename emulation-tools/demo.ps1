@@ -15,10 +15,13 @@
 #>
 param(
     [string]$Name = '',
-    [switch]$Rebuild
+    [switch]$Rebuild,
+    [string]$RemoteHost = '100.99.16.110',   # for 'isaac': the Isaac Sim machine's Tailscale address
+    [int]$RemotePort = 50061,                # for 'isaac': the UDP port isaac_sim_bridge_test.py listens on
+    [int]$Seconds = 150                      # for 'isaac': how long the PC side stays up (the car scene takes longer to load)
 )
 
-$valid = 'hello', 'mcu', 'cantest', 'twonode', 'motor', 'pedal', 'sim'
+$valid = 'hello', 'mcu', 'cantest', 'twonode', 'motor', 'pedal', 'sim', 'simconnect', 'isaac', 'bms', 'lora'
 if ($valid -notcontains $Name) {
     Write-Host ''
     Write-Host 'Pick which screenshot to recreate, for example:  .\emulation-tools\demo.ps1 hello' -ForegroundColor Yellow
@@ -30,6 +33,10 @@ if ($valid -notcontains $Name) {
     Write-Host '  motor     screenshot 5  firmware''s motor status from the emulated H300'
     Write-Host '  pedal     screenshot 6  pedal moves the motor'
     Write-Host '  sim       screenshot 7  closed loop with the mock simulator'
+    Write-Host '  simconnect         same loop, but the relay starts the conversation (for a simulator on another machine)'
+    Write-Host '  isaac              PC side for a real Isaac Sim machine: QEMU + relay sending to -RemoteHost/-RemotePort'
+    Write-Host '  bms                the emulated REC Master 10M BMS on the bus next to the firmware and the motor'
+    Write-Host '  lora               two ESP32s run the real RadioLib over emulated SX1262 LoRa radios'
     Write-Host ''
     exit 0
 }
@@ -60,9 +67,11 @@ function Merge-Image($buildDir, $out) {
     if (-not (Test-Path $out)) { throw "could not create flash image $out" }
 }
 
-function Start-Qemu($image, $uart0, $uart1Port) {
+function Start-Qemu($image, $uart0, $uart1Port, $uart2Port) {
     $a = '-M esp32 -m 4M -drive "file={0},if=mtd,format=raw" -nographic -serial "{1}"' -f $image, $uart0
     if ($uart1Port) { $a += (' -serial "tcp:127.0.0.1:{0},server,nowait"' -f $uart1Port) }
+    elseif ($uart2Port) { $a += ' -serial null' }   # UART2 is the third -serial, so UART1 needs a placeholder
+    if ($uart2Port) { $a += (' -serial "tcp:127.0.0.1:{0},server,nowait"' -f $uart2Port) }
     $proc = Start-Process $Qemu -ArgumentList $a -PassThru -WindowStyle Hidden
     $script:started += $proc
     return $proc
@@ -121,6 +130,25 @@ function Ensure-TestProject($projectName, $mainFile) {
         $ok = ($LASTEXITCODE -eq 0)
         Pop-Location
         if (-not $ok) { throw "build failed, see $Tmp\build_$projectName.log" }
+        Merge-Image (Join-Path $dir 'build') $img
+    }
+    return $img
+}
+
+function Ensure-LoraImage($role) {
+    $dir = Join-Path $Tmp "lora_$role"
+    $img = Join-Path $Tmp "lora_$role.bin"
+    if ($Rebuild -or -not (Test-Path $img)) {
+        Say "Building the LoRa $role test node (RadioLib 7.6.0 is downloaded the first time)..."
+        Push-Location $Tmp
+        if (-not (Test-Path $dir)) { idf.py create-project "lora_$role" *>$null }
+        Copy-Item (Join-Path $Here 'lora_test\*') (Join-Path $dir 'main') -Force
+        Set-Location $dir
+        idf.py -D LORA_ROLE=$role set-target esp32 *>"$Tmp\build_lora_$role.log"
+        idf.py build *>>"$Tmp\build_lora_$role.log"
+        $ok = ($LASTEXITCODE -eq 0)
+        Pop-Location
+        if (-not $ok) { throw "build failed, see $Tmp\build_lora_$role.log" }
         Merge-Image (Join-Path $dir 'build') $img
     }
     return $img
@@ -209,6 +237,56 @@ try {
             Start-Sleep 2
             Say '=== SCREENSHOT 7: closed loop with the mock simulator (takes about 1 minute) ==='
             python (Join-Path $Here 'mock_sim.py') 6000 56 '50@0,100@10,20@22,0@34'
+        }
+        'simconnect' {
+            # same loop as 'sim', but the simulator LISTENS (UDP 6100) and the relay starts the conversation
+            $img = Ensure-McuImage
+            $null = Start-Qemu $img 'tcp:127.0.0.1:5000,server,nowait' 5001
+            Start-Sleep 2
+            $null = Start-Python 'can_relay.py' '5001 90 --motor --quiet --sim-connect 127.0.0.1:6100' (Join-Path $Tmp 'simconnect_relay.txt')
+            Say '=== closed loop with the mock simulator listening; the relay starts the conversation (about 1 minute) ==='
+            python (Join-Path $Here 'mock_sim.py') 6100 56 '50@0,100@10,20@22,0@34' listen
+        }
+        'lora' {
+            # two QEMU nodes run the real RadioLib against emulated SX1262 chips in lora_relay.py
+            $imgTx = Ensure-LoraImage 'TX'
+            $imgRx = Ensure-LoraImage 'RX'
+            $null = Start-Qemu $imgRx "file:$Tmp\lora_rx.log" $null 5012
+            $null = Start-Qemu $imgTx "file:$Tmp\lora_tx.log" $null 5011
+            Start-Sleep 2
+            $relayOut = Join-Path $Tmp 'lora_relay.txt'
+            $p = Start-Python 'lora_relay.py' '5011,5012 90' $relayOut
+            Say '=== two ESP32s run RadioLib over emulated LoRa radios (about 90 s) ==='
+            $p.WaitForExit()
+            Say '--- transmitter ---'
+            Get-Content "$Tmp\lora_tx.log" | Select-String 'LORA' | ForEach-Object { $_.Line -replace '^.*?(LORA)', '$1' }
+            Say '--- receiver ---'
+            Get-Content "$Tmp\lora_rx.log" | Select-String 'LORA' | ForEach-Object { $_.Line -replace '^.*?(LORA)', '$1' }
+            Say '--- relay summary ---'
+            Get-Content $relayOut | Where-Object { $_ -match '^lora relay' }
+        }
+        'bms' {
+            # the 10M BMS next to the firmware and the emulated motor; the pack current follows the motor's current
+            $img = Ensure-McuImage
+            $null = Start-Qemu $img 'tcp:127.0.0.1:5000,server,nowait' 5001
+            Start-Sleep 2
+            $relayOut = Join-Path $Tmp 'bms_relay.txt'
+            $p = Start-Python 'can_relay.py' '5001 70 --motor --bms --quiet --pedal "50@0,100@14,20@26,0@38"' $relayOut
+            Say '=== the emulated BMS (REC Master 10M) on the bus for 70 s ==='
+            $p.WaitForExit()
+            Get-Content $relayOut | Where-Object { $_ -match '^relay: (frames|motor|BMS)' } | ForEach-Object { $_ -replace "^(.{150}).*", '$1 ...' }
+        }
+        'isaac' {
+            # PC side only: QEMU + the relay, sending state to the Isaac Sim machine. Start isaac_sim_bridge_test.py there.
+            $img = Ensure-McuImage
+            $null = Start-Qemu $img 'tcp:127.0.0.1:5000,server,nowait' 5001
+            Start-Sleep 2
+            $relayOut = Join-Path $Tmp 'isaac_relay.txt'
+            $p = Start-Python 'can_relay.py' ("5001 {2} --motor --quiet --sim-connect {0}:{1}" -f $RemoteHost, $RemotePort, $Seconds) $relayOut
+            Say ("=== PC side is running for {2} s, sending to {0}:{1}. Start the Isaac Sim script on the Isaac Sim machine now. ===" -f $RemoteHost, $RemotePort, $Seconds)
+            $p.WaitForExit()
+            Say '=== relay summary (simulator packets in = answers received from Isaac Sim) ==='
+            Get-Content $relayOut | Where-Object { $_ -match '^relay: (simulator|motor)' }
         }
     }
 }

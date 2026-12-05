@@ -1,4 +1,8 @@
-"""How to connect Isaac Sim to the QEMU relay. NOT TESTED against a real Isaac Sim: the machine this was written on
+"""OLD DRAFT, superseded: this file uses `World` / `add_physics_callback` from isaacsim.core.api, which Isaac Sim 6.1 keeps
+only under standalone_examples/deprecated. The current pattern (SimulationManager.register_callback with
+IsaacEvents.POST_PHYSICS_STEP) is in isaac_sim_bridge_test.py. This file will be rewritten once a vehicle model exists.
+
+How to connect Isaac Sim to the QEMU relay. NOT TESTED against a real Isaac Sim: the machine this was written on
 (RTX 4050 Laptop, 6 GB VRAM) is below Isaac Sim's requirements. Only the bridge side (qemu_bridge_client.py) was tested,
 with mock_sim.py standing in for the simulator.
 

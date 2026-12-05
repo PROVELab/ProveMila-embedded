@@ -27,10 +27,16 @@ parser.add_argument("--inject-id", type=lambda x: int(x, 0))
 parser.add_argument("--inject-data", default="")
 parser.add_argument("--inject-period", type=float, default=1.0)
 parser.add_argument("--motor", action="store_true", help="emulate the H300 motor controller (h300_emulator.py)")
+parser.add_argument("--bms", action="store_true",
+                    help="emulate the REC Master 10M BMS: its CAN messages 0x041-0x045 every 150 ms (bms_emulator.py). With "
+                         "--motor, the pack current follows the motor's battery current")
 parser.add_argument("--quiet", action="store_true", help="only print a summary, not every frame")
 parser.add_argument("--pedal", help='emulated accel pedal schedule "PERCENT@SECONDS,..." counted from the first frame '
                                     'the MCU sends, e.g. "50@0,100@10,0@20"')
 parser.add_argument("--sim-port", type=int, help="UDP port for the simulator bridge (Isaac Sim); needs --motor")
+parser.add_argument("--sim-connect", metavar="HOST:PORT",
+                    help="like --sim-port, but this relay starts the conversation: it sends state to a simulator that is "
+                         "listening on HOST:PORT (use when the simulator machine cannot reach this PC); needs --motor")
 parser.add_argument("--sim-rate", type=float, default=50.0, help="how many state packets per second go to the simulator")
 args = parser.parse_args()
 
@@ -44,12 +50,19 @@ if args.motor:
 
     motor = H300Emulator()
 
+bms = None
+if args.bms:
+    from bms_emulator import BmsEmulator
+
+    bms = BmsEmulator()
+
 ports = [int(p) for p in args.ports.split(",")]
 socks = []
 lock = threading.Lock()
 counts = {p: 0 for p in ports}
 seen = {}        # can id -> frames seen from QEMU nodes
 seen_motor = {}  # can id -> frames sent by the emulated motor controller
+seen_bms = {}    # can id -> frames sent by the emulated BMS
 
 
 def checksum(frame):
@@ -125,7 +138,7 @@ def pump(i):
                         except OSError:
                             pass
             if int.from_bytes(frame[2:6], "little") == REFERENCE_ID and frame[6] >= 5:
-                last_reference.update(pwm_ref_sel=frame[7], reference_raw=int.from_bytes(frame[8:10], "little"),
+                last_reference.update(pwm_ref_sel=frame[7], reference_raw=int.from_bytes(frame[8:10], "little", signed=True),
                                       discharge_limit_pct=frame[10], charge_limit_pct=frame[11])
             if motor is not None:
                 can_id = int.from_bytes(frame[2:6], "little")
@@ -133,11 +146,12 @@ def pump(i):
                     send_from_motor(reply_id, reply_data)
 
 
-def send_from_motor(can_id, data):
+def send_from_motor(can_id, data, source="motor", counter=None):
     frame = encode(can_id, data)
-    seen_motor[can_id] = seen_motor.get(can_id, 0) + 1
+    counter = seen_motor if counter is None else counter
+    counter[can_id] = counter.get(can_id, 0) + 1
     if not args.quiet:
-        print(f"[{time.strftime('%H:%M:%S')}] motor -> bus: {describe(frame)}", flush=True)
+        print(f"[{time.strftime('%H:%M:%S')}] {source} -> bus: {describe(frame)}", flush=True)
     with lock:
         for s in socks:
             try:
@@ -166,6 +180,8 @@ def sim_receive_loop(sock):
     while True:
         try:
             data, addr = sock.recvfrom(4096)
+        except ConnectionResetError:
+            continue  # Windows reports "port unreachable" from an earlier send this way (simulator not listening yet)
         except OSError:
             return
         try:
@@ -189,10 +205,13 @@ def sim_send_loop(sock):
         time.sleep(1.0 / args.sim_rate)
         if sim_state["addr"] is None:
             continue
-        active = bool(last_reference["pwm_ref_sel"] & 0b100)
         state = {
             "t": time.time(),
-            "reference_rpm": last_reference["reference_raw"] * 0.125 if active else 0.0,  # what the MCU commands
+            **motor.reference_summary(),  # reference_mode, reference_current_a, reference_speed_rpm, pwm_on, ...
+            # legacy key: the reference times 0.125 whatever the mode is. It is RPM only in speed mode; the firmware sends
+            # a current reference (EDrive manual, byte 0 selection 2), where it is Arms. Use reference_mode and the
+            # reference_current_a / reference_speed_rpm keys instead.
+            "reference_rpm": motor.reference_raw * 0.125 if motor.active else 0.0,
             "reference_raw": last_reference["reference_raw"],
             "pwm_ref_sel": last_reference["pwm_ref_sel"],
             "discharge_limit_pct": last_reference["discharge_limit_pct"],
@@ -234,6 +253,15 @@ def motor_tick_loop():
             send_from_motor(reply_id, reply_data)
 
 
+def bms_tick_loop():
+    while True:
+        time.sleep(0.01)
+        if motor is not None:
+            bms.set_current(motor.dc_current_a)  # the pack supplies what the inverter draws
+        for bms_id, bms_data in bms.tick(time.monotonic()):
+            send_from_motor(bms_id, bms_data, "bms", seen_bms)
+
+
 def inject_loop():
     payload = bytes.fromhex(args.inject_data)
     frame = encode(args.inject_id, payload)
@@ -256,21 +284,33 @@ if args.inject_id is not None:
     threading.Thread(target=inject_loop, daemon=True).start()
 if motor is not None:
     threading.Thread(target=motor_tick_loop, daemon=True).start()
+if bms is not None:
+    threading.Thread(target=bms_tick_loop, daemon=True).start()
 if args.pedal:
     threading.Thread(target=pedal_loop, daemon=True).start()
-if args.sim_port:
+if args.sim_port or args.sim_connect:
     if motor is None:
-        raise SystemExit("--sim-port needs --motor")
+        raise SystemExit("--sim-port / --sim-connect need --motor")
     sim_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sim_sock.bind(("0.0.0.0", args.sim_port))
-    print(f"relay: simulator bridge listening on UDP {args.sim_port}", flush=True)
+    if args.sim_connect:
+        host, _, port = args.sim_connect.rpartition(":")
+        sim_sock.bind(("0.0.0.0", 0))  # any free port (Windows cannot read from an unbound UDP socket)
+        sim_state["addr"] = (host, int(port))  # we know where the simulator listens, so we speak first
+        print(f"relay: simulator bridge sending to UDP {args.sim_connect}", flush=True)
+    else:
+        sim_sock.bind(("0.0.0.0", args.sim_port))
+        print(f"relay: simulator bridge listening on UDP {args.sim_port}", flush=True)
     threading.Thread(target=sim_receive_loop, args=(sim_sock,), daemon=True).start()
     threading.Thread(target=sim_send_loop, args=(sim_sock,), daemon=True).start()
 time.sleep(args.seconds)
-if args.sim_port:
+if args.sim_port or args.sim_connect:
     print(f"relay: simulator packets in={sim_state['packets_in']} out={sim_state['packets_out']}", flush=True)
 print("relay: frames seen per port:", counts, flush=True)
 print("relay: frames from QEMU nodes by id:", {hex(k): v for k, v in sorted(seen.items())}, flush=True)
 if motor is not None:
     print("relay: frames from emulated motor by id:", {k: v for k, v in sorted(seen_motor.items())}, flush=True)
     print(f"relay: motor saw {motor.resets} reset(s), {motor.references} reference frame(s)", flush=True)
+if bms is not None:
+    print("relay: frames from emulated BMS by id:", {hex(k): v for k, v in sorted(seen_bms.items())}, flush=True)
+    print(f"relay: BMS pack at the end: {bms.soc * 100:.2f} % charge, {bms.pack_voltage():.1f} V, {bms.current_a:.1f} A, "
+          f"{bms.temp_c:.1f} C", flush=True)

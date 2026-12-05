@@ -4,19 +4,23 @@ It plays the part of the simulation: a throttle profile (what the autonomy stack
 pedal, and a tiny vehicle model (a first-order lag with more inertia than the built-in H300 model) turns the motor
 command the firmware sends into a speed, which goes back so the emulated motor controller reports it to the MCU.
 
-Usage: python mock_sim.py <bridge udp port> <seconds> "PERCENT@SECONDS,..."
+Usage: python mock_sim.py <udp port> <seconds> "PERCENT@SECONDS,..." [listen]
+
+Without "listen" it talks to a relay started with --sim-port <port> (this script starts the conversation).
+With "listen" it waits on <port> for a relay started with --sim-connect HOST:<port> (the relay starts the conversation).
 """
 import sys
 import time
 
-from qemu_bridge_client import QemuBridge
+from qemu_bridge_client import QemuBridge, QemuBridgeListener
 
 port, duration = int(sys.argv[1]), float(sys.argv[2])
 profile = sorted((float(t), int(p)) for p, t in (item.split("@") for item in sys.argv[3].split(",")))
+listen = len(sys.argv) > 4 and sys.argv[4] == "listen"
 
 VEHICLE_TIME_CONSTANT_S = 1.5  # slower than the built-in motor model (0.5 s), so we can tell the sim owns the speed
 
-bridge = QemuBridge(port=port)
+bridge = QemuBridgeListener(port=port) if listen else QemuBridge(port=port)
 speed = 0.0
 pedal = profile[0][1]
 start = last = time.time()
